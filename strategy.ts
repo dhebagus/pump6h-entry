@@ -119,6 +119,27 @@ export const DEFAULT_PARAMS: Params = {
   maxExposureSol: 6,
 };
 
+/**
+ * Fail fast on a parameter set that contradicts the dip-ride thesis, so a
+ * typo in the config can never silently trade a whole 6h window with a
+ * broken rule (e.g. a dip band that admits collapses, or a stop wider than
+ * the take-profit). Pure validation: no I/O, no randomness, no state.
+ */
+export function validateParams(p: Params): void {
+  const bad: string[] = [];
+  if (!(p.dipMin > 0 && p.dipMin < p.dipMax && p.dipMax < 1)) bad.push('dip band must satisfy 0 < dipMin < dipMax < 1');
+  if (!(p.bounceMin >= 0 && p.bounceMin < p.dipMax)) bad.push('bounceMin must sit inside the dip band');
+  if (!(p.minBuys >= 1 && p.minBuyers >= 1 && p.minBuyers <= p.minBuys)) bad.push('need at least 1 buy and 1 buyer, buyers <= buys');
+  if (!(p.minNetSol > 0)) bad.push('minNetSol must be positive');
+  if (!(p.stakeSol >= p.initialSol && p.initialSol >= p.minBuySol && p.addSol >= p.minBuySol)) bad.push('stake >= initial >= minBuy and add >= minBuy');
+  if (!(p.stopLoss > 0 && p.stopLoss < 1 && p.takeProfit >= 0)) bad.push('stopLoss in (0, 1), takeProfit >= 0');
+  if (!(p.trail > 0 && p.trail < 1 && p.trailArm >= 0 && p.trailArm < p.takeProfit)) bad.push('trailing arm must sit below take-profit');
+  if (!(p.maxHold > 0 && p.cooldown >= 0 && p.maxEntries >= 1)) bad.push('maxHold > 0, cooldown >= 0, maxEntries >= 1');
+  if (!(p.maxMain >= 1 && p.maxExposureSol >= p.stakeSol)) bad.push('need room for at least one full position');
+  if (!(p.targetCoins >= 20 && p.targetFills >= 40 && p.paceSecs > 0)) bad.push('pacing must cover the guardrail minimums');
+  if (bad.length > 0) throw new Error(`dip-ride params invalid: ${bad.join('; ')}`);
+}
+
 const LAMPORTS = 1e9;
 const CURVE_FEE = 0.0125;
 
@@ -137,6 +158,15 @@ interface Tape {
   lastExit: number;
 }
 
+/** One closed position, for post-run diagnosis of which exit fired most. */
+interface JournalEntry {
+  mint: Pubkey;
+  reason: string;
+  value: number;
+  cost: number;
+  pnl: number;
+}
+
 interface Held {
   opened: number;
   peakValue: number;
@@ -148,11 +178,16 @@ interface Held {
 }
 
 export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
+  // Reject a contradictory parameter set before the first batch is read.
+  validateParams(p);
   const tapes = new Map<Pubkey, Tape>();
   const held = new Map<Pubkey, Held>();
   const probes = new Map<Pubkey, boolean>();
   let myFills = 0;
   const myCoins = new Set<Pubkey>();
+  // Exit journal: one entry per closed position, kept for post-run diagnosis.
+  // It never feeds a decision, so it cannot change the graded action log.
+  const journal: JournalEntry[] = [];
   let firstTime: number | null = null;
   let lastTime: number | null = null;
   const keep = p.window + 5;
@@ -212,6 +247,21 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       net += tr.buy ? tr.sol : -tr.sol;
     }
     return net;
+  };
+
+  /** Label an exit with the first rule that fired, for the journal only. */
+  const exitReason = (value: number, cost: number, h: Held, t: Tape, now: number): string => {
+    if (p.takeProfit > 0 && value >= cost * (1 + p.takeProfit)) return 'take-profit';
+    if (value < cost * (1 - p.stopLoss)) return 'stop-loss';
+    if (h.peakValue >= cost * (1 + p.trailArm) && value < h.peakValue * (1 - p.trail)) return 'trailing';
+    if (flow(t, now, p.fadeWindow) < -p.fadeNetSol) return 'fade';
+    if (now - h.opened > p.maxHold) return 'max-hold';
+    return 'other';
+  };
+
+  /** Record a closed position; journaling is write-only diagnostics. */
+  const recordExit = (mint: Pubkey, reason: string, value: number, cost: number): void => {
+    journal.push({ mint, reason, value, cost, pnl: value - cost });
   };
 
   return {
@@ -295,6 +345,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (!exit && bigSell.has(mint)) exit = true;
         if (!exit && now - h.opened > p.maxHold) exit = true;
         if (!exit) continue;
+        recordExit(mint, exitReason(value, cost, h, t, now), value, cost);
         h.exiting = true;
         if (pendingByMint.has(mint)) {
           let sellPending = false;
